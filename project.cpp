@@ -1,269 +1,303 @@
-// Lab 1-1, multi-pass rendering with FBOs and HDR.
-// Revision for 2013, simpler light, start with rendering on quad in final stage.
-// Switched to low-res Stanford Bunny for more details.
-// No HDR is implemented to begin with. That is your task.
+// Lab 4 – Terrain generation from a TGA heightmap (single file demo)
+//
+// Uses your framework: MicroGlut, GL_utilities, VectorUtils4, LittleOBJLoader, LoadTGA.
+//
+// - Loads a TGA heightmap with LoadTGATextureData(...)
+// - Builds a grid mesh from the image (one vertex per texel)
+// - Computes normals via central differences so lighting looks correct
+// - Writes terrain shaders to disk on startup (terrain.vert/terrain.frag)
+//
+// Controls: none (just renders). Tweak HEIGHT_SCALE and CELL_SIZE below.
 
-// 2018: No zpr, trackball code added in the main program.
-// 2021: Updated to use LittleOBJLoader.
-// 2022: Cleaned up. Made C++ variant.
-
-#include <stdio.h>
-#include <math.h>
-#include <stdlib.h>
-#include "MicroGlut.h"
 #define MAIN
+#include "MicroGlut.h"
+#include "GL_utilities.h"
 #include "VectorUtils4.h"
 #include "LittleOBJLoader.h"
-#include "GL_utilities.h"
-// uses framework Cocoa
-// uses framework OpenGL
+#include "LoadTGA.h"
 
-// Window size is defined here since it is also used for the FBOs
-const int initWidth=800, initHeight=800;
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#define radians(deg) ((deg) * (M_PI / 180.0f))
 
-#define NUM_LIGHTS 4
+// --------------------- Tweakables ---------------------
+static const float HEIGHT_SCALE = 100.0f;   // world units for height = 1.0
+static const float CELL_SIZE_X    = 1.0f;
+static const float CELL_SIZE_Z    = 1.0f;    // world distance between adjacent height samples
+static const char* HEIGHTMAP_TGA = "noiseTexture2.tga"; // your Perlin TGA
+static const char* DIFFUSE_TGA   = "maskros512.tga"; // any color texture to visualize UVs
 
+// --------------------- Globals ------------------------
 mat4 projectionMatrix;
-mat4 viewMatrix, modelToWorldMatrix;
+GLuint program = 0;
+GLuint texDiffuse = 0;
+
+Model* terrainModel = NULL;
+TextureData ttex; // heightmap data
+
+vec3 cameraPos = {0.0f, 5.0f, 8.0f};  // Camera's position
+vec3 cameraFront = {0.0f, 0.0f, -1.0f}; // Direction camera is facing
+vec3 cameraUp = {0.0f, 1.0f, 0.0f}; // Up direction
+
+float yaw = -90.0f; // Left/right rotation
+float pitch = 0.0f; // Up/down rotation
+float cameraSpeed = 5.0f;
 
 
-GLfloat square[] = {
-							-1,-1,0,
-							-1,1, 0,
-							1,1, 0,
-							1,-1, 0};
-GLfloat squareTexCoord[] = {
-							 0, 0,
-							 0, 1,
-							 1, 1,
-							 1, 0};
-GLuint squareIndices[] = {0, 1, 2, 0, 2, 3};
+// --------------------- Height sampling helpers ---------------------
+static inline float luminance_u8(unsigned char r, unsigned char g, unsigned char b)
+{
+    // Rec. 709 luminance
+    return (0.2126f*r + 0.7152f*g + 0.0722f*b) / 255.0f;
+}
+static inline float sampleHeight(TextureData* tex, int x, int z)
+{
+    // Clamp for border; texture is row-major: x + z*width
+    if (x < 0) x = 0; if (z < 0) z = 0;
+    if (x >= (int)tex->width)  x = tex->width-1;
+    if (z >= (int)tex->height) z = tex->height-1;
 
-Model* squareModel;
+    const int idx = x + z * tex->width;
+    const int bpp = tex->bpp;            // bits per pixel (8, 24, 32)
+    const int ch  = bpp / 8;
+    const unsigned char* data = tex->imageData;
 
-//----------------------Globals-------------------------------------------------
-Model *model1;
-FBOstruct *fbo1, *fbo2, *fbo3, *fbo4;
-GLuint phongshader = 0, plaintextureshader = 0, mergeshader = 0, lowpassshader = 0, trunkshader = 0;
+    if (ch == 1)
+    {
+        unsigned char v = data[idx];
+        return (float)v / 255.0f;
+    }
+    else if (ch == 3 || ch == 4)
+    {
+        // LoadTGA typically returns RGB(A). If your loader is BGR, swap r<->b.
+        const unsigned char* p = &data[idx * ch];
+        unsigned char r = p[0], g = p[1], b = p[2];
+        return luminance_u8(r,g,b);
+    }
+    else
+    {
+        // Unexpected format; fall back
+        return 0.0f;
+    }
+}
 
-//-------------------------------------------------------------------------------------
+// --------------------- Model builder ---------------------
+static Model* GenerateTerrain(TextureData* tex)
+{
+    const int W = tex->width;
+    const int H = tex->height;
 
+    const int vertexCount   = W * H;
+    const int triangleCount = (W - 1) * (H - 1) * 2;
+    const int indexCount    = triangleCount * 3;
+
+    vec3* positions = (vec3*)malloc(sizeof(vec3) * vertexCount);
+    vec3* normals   = (vec3*)malloc(sizeof(vec3) * vertexCount);
+    vec2* uvs       = (vec2*)malloc(sizeof(vec2) * vertexCount);
+    GLuint* indices = (GLuint*)malloc(sizeof(GLuint) * indexCount);
+
+    if (!positions || !normals || !uvs || !indices)
+    {
+        fprintf(stderr, "Out of memory\n"); exit(1);
+    }
+
+    // Center the grid around origin in XZ
+    const float originX = -0.5f * (W - 1) * CELL_SIZE_X;
+    const float originZ = -0.5f * (H - 1) * CELL_SIZE_Z;
+
+    // Build positions + UVs
+    for (int z = 0; z < H; ++z)
+    {
+        for (int x = 0; x < W; ++x)
+        {
+            const int i = x + z * W;
+            float h = sampleHeight(tex, x, z) * HEIGHT_SCALE;
+
+            positions[i].x = originX + x * CELL_SIZE_X;
+            positions[i].y = h;
+            positions[i].z = originZ + z * CELL_SIZE_Z;
+
+            // normalized UVs (0..1); change scaling to tile textures if you like
+            uvs[i].x = (float)x / (float)(W - 1);
+            uvs[i].y = (float)z / (float)(H - 1);
+        }
+    }
+
+    // Compute normals by central differences
+    // dh/dx ~ (h(x+1,z) - h(x-1,z)) / (2*CELL_SIZE)
+    // dh/dz ~ (h(x,z+1) - h(x,z-1)) / (2*CELL_SIZE)
+    for (int z = 0; z < H; ++z)
+    {
+        for (int x = 0; x < W; ++x)
+        {
+            float hL = sampleHeight(tex, x-1, z) * HEIGHT_SCALE;
+            float hR = sampleHeight(tex, x+1, z) * HEIGHT_SCALE;
+            float hD = sampleHeight(tex, x, z-1) * HEIGHT_SCALE;
+            float hU = sampleHeight(tex, x, z+1) * HEIGHT_SCALE;
+
+            float dhdx = (hR - hL) / (2.0f * CELL_SIZE_X);
+            float dhdz = (hU - hD) / (2.0f * CELL_SIZE_Z);
+
+            // The surface can be represented by y = h(x,z); a normal is cross(d/dx, d/dz)
+            vec3 n = SetVector(-dhdx, 1.0f, -dhdz);
+            n = Normalize(n);
+            normals[x + z * W] = n;
+        }
+    }
+
+    // Build indices (two triangles per cell)
+    int k = 0;
+    for (int z = 0; z < H - 1; ++z)
+    {
+        for (int x = 0; x < W - 1; ++x)
+        {
+            int v0 =  x    +  z    * W;
+            int v1 = (x+1) +  z    * W;
+            int v2 =  x    + (z+1) * W;
+            int v3 = (x+1) + (z+1) * W;
+
+            // triangle 1: v0, v2, v1
+            indices[k++] = v0; indices[k++] = v2; indices[k++] = v1;
+            // triangle 2: v1, v2, v3
+            indices[k++] = v1; indices[k++] = v2; indices[k++] = v3;
+        }
+    }
+
+    // Upload to GPU
+    Model* model = LoadDataToModel(
+        positions,
+        normals,
+        uvs,
+        NULL,
+        indices,
+        vertexCount,
+        indexCount);
+
+    free(positions); free(normals); free(uvs); free(indices);
+    return model;
+}
+
+// --------------------- App init/display ---------------------
 void init(void)
 {
-	dumpInfo();  // shader info
-
-	// GL inits
-	glClearColor(0.1, 0.1, 0.3, 0);
-	glClearDepth(1.0);
-	glEnable(GL_DEPTH_TEST);
-	glDisable(GL_CULL_FACE);
-	printError("GL inits");
-
-	// Load and compile shaders
-	plaintextureshader = loadShaders("plaintextureshader.vert", "plaintextureshader.frag");  // puts texture on teapot
-	phongshader = loadShaders("phong.vert", "phong.frag");  // renders with light (used for initial renderin of teapot)
-    mergeshader = loadShaders("plaintextureshader.vert", "merge.frag");
-    lowpassshader = loadShaders("plaintextureshader.vert", "lowpassfilter.frag");
-    trunkshader = loadShaders("plaintextureshader.vert", "trunk.frag");
-	printError("init shader");
-
-	fbo1 = initFBO(initWidth, initHeight, 0);
-	fbo2 = initFBO(initWidth, initHeight, 0);
-    fbo3 = initFBO(initWidth, initHeight, 0);
-    fbo4 = initFBO(initWidth, initHeight, 0);
-	// load the model
-	model1 = LoadModel("stanford-bunny.obj");
-
-	squareModel = LoadDataToModel(
-			(vec3 *)square, NULL, (vec2 *)squareTexCoord, NULL,
-			squareIndices, 4, 6);
-
-	vec3 cam = vec3(0, 5, 15);
-	vec3 point = vec3(0, 1, 0);
-	vec3 up = vec3(0, 1, 0);
-	viewMatrix = lookAtv(cam, point, up);
-	modelToWorldMatrix = IdentityMatrix();
-}
-
-void runfilter(GLuint shader, FBOstruct *in1, FBOstruct *in2, FBOstruct *out)
-
-{
-
-    glUseProgram(shader);
-
-
-
-    // Many of these things would be more efficiently done once and for all
-
+    // GL init
+    glClearColor(0.4, 0.6, 0.9, 0.0);
+    glEnable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
+    printError("GL inits");
 
-    glDisable(GL_DEPTH_TEST);
-
-    glUniform1i(glGetUniformLocation(shader, "texUnit"), 0);
-
-    glUniform1i(glGetUniformLocation(shader, "texUnit2"), 1);
-
-    // pass texel size (your FBOs are initWidth x initHeight)
-   /* GLint texelLoc = glGetUniformLocation(shader, "texel");
-    if (texelLoc >= 0)
-        glUniform2f(texelLoc, 1.0f / float(initWidth), 1.0f / float(initHeight));*/
-
-    useFBO(out, in1, in2);
+    projectionMatrix = frustum(-0.1, 0.1, -0.1, 0.1, 0.2, 5000.0f);
 
 
-    DrawModel(squareModel, shader, "in_Position", NULL, "in_TexCoord");
+    // Shader
+    program = loadShaders("terrain.vert", "terrain.frag");
+    glUseProgram(program);
+    printError("init shader");
+    glUniformMatrix4fv(glGetUniformLocation(program, "projMatrix"), 1, GL_TRUE, projectionMatrix.m);
+    glUniform1i(glGetUniformLocation(program, "tex"), 0); // texture unit 0
 
-    glFlush();
+    // Optional diffuse texture (for color); not required for height
+    LoadTGATextureSimple(DIFFUSE_TGA, &texDiffuse);
 
+    // Heightmap
+    if (!LoadTGATextureData(HEIGHTMAP_TGA, &ttex))
+    {
+        fprintf(stderr, "Failed to load %s\n", HEIGHTMAP_TGA);
+        exit(1);
+    }
+    printf("Heightmap: %dx%d, bpp=%d\n", ttex.width, ttex.height, ttex.bpp);
+
+    // Build terrain from heightmap
+    terrainModel = GenerateTerrain(&ttex);
+    printError("init terrain");
+
+    printf("Note: DrawModel may warn about inNormal if the compiler optimizes it away; that's fine.\n");
 }
 
-//-------------------------------callback functions------------------------------------------
+void moveCamera() {
+    vec3 right = normalize(cross(cameraFront, cameraUp));
+    float rotationSpeed = 2.0f;
+
+    if (glutKeyIsDown('w')) // Move forward
+        cameraPos = VectorAdd(cameraPos, ScalarMult(cameraFront, cameraSpeed));
+    if (glutKeyIsDown('s')) // Move backward
+        cameraPos = VectorSub(cameraPos, ScalarMult(cameraFront, cameraSpeed));
+    if (glutKeyIsDown('a')) // Move left (strafe)
+        cameraPos = VectorSub(cameraPos, ScalarMult(right, cameraSpeed));
+    if (glutKeyIsDown('d')) // Move right (strafe)
+        cameraPos = VectorAdd(cameraPos, ScalarMult(right, cameraSpeed));
+    if (glutKeyIsDown('q')) // Move up
+        cameraPos = VectorAdd(cameraPos, ScalarMult(cameraUp, cameraSpeed));
+    if (glutKeyIsDown('e')) // Move down
+        cameraPos = VectorSub(cameraPos, ScalarMult(cameraUp, cameraSpeed));
+
+    if (glutKeyIsDown(GLUT_KEY_LEFT))  // Rotate left
+        yaw -= rotationSpeed;
+    if (glutKeyIsDown(GLUT_KEY_RIGHT)) // Rotate right
+        yaw += rotationSpeed;
+    if (glutKeyIsDown(GLUT_KEY_UP))    // Look up
+        pitch += rotationSpeed;
+    if (glutKeyIsDown(GLUT_KEY_DOWN))  // Look down
+        pitch -= rotationSpeed;
+
+    // Clamp pitch to avoid flipping
+    if (pitch > 89.0f)
+        pitch = 89.0f;
+    if (pitch < -89.0f)
+        pitch = -89.0f;
+
+    // Update cameraFront vector based on yaw and pitch
+    vec3 front;
+    front.x = cos(radians(yaw)) * cos(radians(pitch));
+    front.y = sin(radians(pitch));
+    front.z = sin(radians(yaw)) * cos(radians(pitch));
+    cameraFront = normalize(front);
+}
+
 void display(void)
 {
-	mat4 vm2;
-	
-	// This function is called whenever it is time to render
-	//  a new frame; due to the idle()-function below, this
-	//  function will get called several times per second
+    moveCamera();
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-	// render to fbo1!
-	useFBO(fbo1, 0L, 0L);
+    mat4 total, modelToWorld, worldToView;
+    glUseProgram(program);
 
-	// Clear framebuffer & zbuffer
-	glClearColor(0.2,0.2,0.5,0);
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // Camera
+    vec3 cam = vec3(0, 5, 8);
+	vec3 lookAtPoint = vec3(2, 0, 2);
+	worldToView = lookAt(cameraPos.x, cameraPos.y, cameraPos.z,
+                         cameraPos.x + cameraFront.x, cameraPos.y + cameraFront.y, cameraPos.z + cameraFront.z,
+                         cameraUp.x, cameraUp.y, cameraUp.z);
+	modelToWorld = IdentityMatrix();
+	total = worldToView * modelToWorld;
+	glUniformMatrix4fv(glGetUniformLocation(program, "mdlMatrix"), 1, GL_TRUE, total.m);
 
-	// Activate shader program
-	glUseProgram(phongshader);
+    // Light slightly tilted
+    glUniform3f(glGetUniformLocation(program, "uLightDir"), 0.4f, 1.0f, 0.3f);
 
-	vm2 = viewMatrix * modelToWorldMatrix;
-	// Scale and place bunny since it is too small
-	vm2 = vm2 * T(0, -8.5, 0);
-	vm2 = vm2 * S(80,80,80);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texDiffuse);
 
-	glUniformMatrix4fv(glGetUniformLocation(phongshader, "projectionMatrix"), 1, GL_TRUE, projectionMatrix.m);
-	glUniformMatrix4fv(glGetUniformLocation(phongshader, "modelviewMatrix"), 1, GL_TRUE, vm2.m);
-	glUniform1i(glGetUniformLocation(phongshader, "texUnit"), 0);
+    DrawModel(terrainModel, program, "inPosition", "inNormal", "inTexCoord");
 
-    
-
-	// Enable Z-buffering
-	glEnable(GL_DEPTH_TEST);
-	// Enable backface culling
-	glEnable(GL_CULL_FACE);
-	glCullFace(GL_BACK);
-
-        
-
-	DrawModel(model1, phongshader, "in_Position", "in_Normal", NULL);
-    runfilter(trunkshader, fbo1, 0L, fbo2);
-
-    for (int i = 0; i < 50; i++) {
-        runfilter(lowpassshader,  fbo2 , 0L , fbo3);
-        FBOstruct* temp = fbo2;
-        fbo2 = fbo3;
-        fbo3 = temp;
-    } 
-
-    runfilter(mergeshader, fbo1, fbo2, fbo3);
-    useFBO(0L, fbo3, 0L);
-   /* runfilter(mergeshader, fbo1, fbo2, fbo3);*/
-	// Done rendering the FBO! Set up for rendering on screen, using the result as texture!
-    
-    DrawModel(model1, phongshader, "in_Position", "in_Normal", NULL);
-
-	// Done rendering the FBO! Set up for rendering on screen, using the result as texture!
-
-//	glFlush(); // Can cause flickering on some systems. Can also be necessary to make drawing complete.
-    
-    
-	
-	glClearColor(0.0, 0.0, 0.0, 0);
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-	// Activate second shader program
-	glUseProgram(plaintextureshader);
-
-	glDisable(GL_CULL_FACE);
-	glDisable(GL_DEPTH_TEST);
-	DrawModel(squareModel, plaintextureshader, "in_Position", NULL, "in_TexCoord");
-
-	glutSwapBuffers();
-    
-  
-    
-
-	glutSwapBuffers();
-
-    
+    glutSwapBuffers();
 }
 
+void mouse(int x, int y) { (void)x; (void)y; }
 
-
-void reshape(GLsizei w, GLsizei h)
+int main(int argc, char **argv)
 {
-	glViewport(0, 0, w, h);
-	GLfloat ratio = (GLfloat) w / (GLfloat) h;
-	projectionMatrix = perspective(90, ratio, 1.0, 1000);
+    glutInit(&argc, argv);
+    glutInitDisplayMode(GLUT_DOUBLE | GLUT_DEPTH);
+    glutInitContextVersion(3, 2);
+    glutInitWindowSize(900, 700);
+    glutCreateWindow("TGA Heightmap Terrain");
+    glutDisplayFunc(display);
+    init();
+    glutRepeatingTimer(20);
+    glutPassiveMotionFunc(mouse);
+    glutMainLoop();
+    return 0;
 }
-
-// Trackball
-
-int prevx = 0, prevy = 0;
-
-void mouseUpDown(int button, int state, int x, int y)
-{
-	if (state == GLUT_DOWN)
-	{
-		prevx = x;
-		prevy = y;
-	}
-}
-
-void mouseDragged(int x, int y)
-{
-	vec3 p;
-	mat4 m;
-	
-	// This is a simple and IMHO really nice trackball system:
-	
-	// Use the movement direction to create an orthogonal rotation axis
-
-	p.y = x - prevx;
-	p.x = -(prevy - y);
-	p.z = 0;
-
-	// Create a rotation around this axis and premultiply it on the model-to-world matrix
-	// Limited to fixed camera! Will be wrong if the camera is moved!
-
-	m = ArbRotate(p, sqrt(p.x*p.x + p.y*p.y) / 50.0); // Rotation in view coordinates	
-	modelToWorldMatrix = Mult(m, modelToWorldMatrix);
-	
-	prevx = x;
-	prevy = y;
-	
-	glutPostRedisplay();
-}
-
-
-//-----------------------------main-----------------------------------------------
-int main(int argc, char *argv[])
-{
-	glutInit(&argc, argv);
-
-	glutInitDisplayMode(GLUT_RGBA | GLUT_DEPTH | GLUT_DOUBLE);
-	glutInitWindowSize(initWidth, initHeight);
-
-	glutInitContextVersion(3, 2);
-	glutCreateWindow ("Render to texture with FBO");
-	glutDisplayFunc(display);
-	glutReshapeFunc(reshape);
-	glutMouseFunc(mouseUpDown);
-	glutMotionFunc(mouseDragged);
-	glutRepeatingTimer(50);
-
-	init();
-	glutMainLoop();
-	exit(0);
-}
-
