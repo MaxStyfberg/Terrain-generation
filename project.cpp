@@ -34,7 +34,7 @@ typedef struct {
 float HEIGHT_SCALE = 100.0f;   // world units for height = 1.0
 static const float CELL_SIZE_X    = 1.0f;
 static const float CELL_SIZE_Z    = 1.0f;    // world distance between adjacent height samples
-static const char* DIFFUSE_TGA   = "t_grainy_sand_01_BaseColor.tga"; // any color texture to visualize UVs
+static const char* DIFFUSE_TGA   = "Texture_4_Diffuse2.tga"; // any color texture to visualize UVs
 int   W = 512, H = 512;         // was 1024 -> lighten the mesh (see perf section)
 uint32_t seed = 1337u;
 int   octaves     = 6;
