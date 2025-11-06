@@ -15,19 +15,35 @@
 #include "VectorUtils4.h"
 #include "LittleOBJLoader.h"
 #include "LoadTGA.h"
+#include "SimpleGUI.h"
+#include "SpriteLight.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#define radians(deg) ((deg) * (M_PI / 180.0f))
+#include <time.h>
 
+#define radians(deg) ((deg) * (M_PI / 180.0f))
+#define USE_PROCEDURAL_HEIGHT 1
+
+typedef struct {
+    unsigned char p[512]; // permutation table duplicated
+} PermTable;
 // --------------------- Tweakables ---------------------
-static const float HEIGHT_SCALE = 100.0f;   // world units for height = 1.0
+float HEIGHT_SCALE = 100.0f;   // world units for height = 1.0
 static const float CELL_SIZE_X    = 1.0f;
 static const float CELL_SIZE_Z    = 1.0f;    // world distance between adjacent height samples
-static const char* HEIGHTMAP_TGA = "noiseTexture2.tga"; // your Perlin TGA
-static const char* DIFFUSE_TGA   = "maskros512.tga"; // any color texture to visualize UVs
+static const char* DIFFUSE_TGA   = "t_grainy_sand_01_BaseColor.tga"; // any color texture to visualize UVs
+int   W = 512, H = 512;         // was 1024 -> lighten the mesh (see perf section)
+uint32_t seed = 1337u;
+int   octaves     = 6;
+float baseFreq    = 0.0045f;
+float baseAmp     = 1.0f;
+float lacunarity  = 2.0f;
+float gain        = 0.5f;
+float contrast    = 1.8f;       // >1 = sharper peaks/valleys
+float gammaCurve  = 0.85f;      // <1 lifts highs; >1 deepens lows
 
 // --------------------- Globals ------------------------
 mat4 projectionMatrix;
@@ -45,6 +61,124 @@ float yaw = -90.0f; // Left/right rotation
 float pitch = 0.0f; // Up/down rotation
 float cameraSpeed = 5.0f;
 
+static inline uint32_t xorshift32(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *s = x; return x;
+}
+
+static void perm_init(PermTable* pt, uint32_t seed)
+{
+    // Fisher-Yates shuffle of 0..255 using xorshift seed
+    unsigned char base[256];
+    for (int i=0;i<256;i++) base[i]=(unsigned char)i;
+    for (int i=255;i>0;i--) {
+        uint32_t r = xorshift32(&seed) % (i+1);
+        unsigned char tmp = base[i]; base[i] = base[r]; base[r] = tmp;
+    }
+    for (int i=0;i<256;i++) { pt->p[i] = base[i]; pt->p[256+i] = base[i]; }
+}
+
+static inline float fadef(float t) { return ((6*t - 15)*t + 10)*t*t*t; }
+static inline float lerpf(float a, float b, float t) { return a + t*(b - a); }
+
+// 4 gradients (like your JS), fast and fine for terrain
+static inline void grad2(int h, float x, float y, float* outDot)
+{
+    switch (h & 3) {
+        case 0: *outDot =  x + y; break;
+        case 1: *outDot = -x + y; break;
+        case 2: *outDot = -x - y; break;
+        default:*outDot =  x - y; break;
+    }
+}
+
+// Perlin 2D in [-1, 1]
+static float perlin2D(float x, float y, const PermTable* pt)
+{
+    int X = (int)floorf(x) & 255;
+    int Y = (int)floorf(y) & 255;
+
+    float xf = x - floorf(x);
+    float yf = y - floorf(y);
+
+    int aa = pt->p[ pt->p[X]   + Y   ];
+    int ab = pt->p[ pt->p[X]   + Y+1 ];
+    int ba = pt->p[ pt->p[X+1] + Y   ];
+    int bb = pt->p[ pt->p[X+1] + Y+1 ];
+
+    float dBL, dTL, dBR, dTR; // bottom-left/top-left/bottom-right/top-right
+    grad2(aa, xf    , yf    , &dBL);
+    grad2(ab, xf    , yf-1.0, &dTL);
+    grad2(ba, xf-1.0, yf    , &dBR);
+    grad2(bb, xf-1.0, yf-1.0, &dTR);
+
+    float u = fadef(xf);
+    float v = fadef(yf);
+
+    float x1 = lerpf(dBL, dBR, u);
+    float x2 = lerpf(dTL, dTR, u);
+    return lerpf(x1, x2, v); // [-~1, ~1]
+}
+
+// Fractal Brownian Motion (FBM). Returns roughly in [-sumAmp, sumAmp].
+static float fbm2D(float x, float y, const PermTable* pt,
+                   int octaves, float freq, float amp, float lacunarity, float gain)
+{
+    float sum = 0.0f;
+    for (int i=0; i<octaves; ++i) {
+        sum += amp * perlin2D(x*freq, y*freq, pt);
+        freq *= lacunarity;
+        amp  *= gain;
+    }
+    return sum;
+}
+
+// Fill a TextureData with an 8-bit grayscale FBM heightmap
+static void CreateProceduralHeightTexture(TextureData* t,
+                                          int W, int H, uint32_t seed,
+                                          int octaves, float baseFreq,
+                                          float baseAmp, float lacunarity, float gain,
+                                          float contrast, float gammaCurve)
+{
+    t->width = W; t->height = H; t->bpp = 8;
+    t->imageData = (unsigned char*)malloc(W*H);
+    if (!t->imageData) { fprintf(stderr, "OOM height image\n"); exit(1); }
+
+    PermTable pt; perm_init(&pt, seed);
+
+    // 1) generate to float buffer
+    float* f = (float*)malloc(sizeof(float)*W*H);
+    if (!f) { fprintf(stderr, "OOM float height\n"); exit(1); }
+
+    float hmin = 1e30f, hmax = -1e30f;
+    for (int y=0; y<H; ++y) {
+        for (int x=0; x<W; ++x) {
+            float n = fbm2D((float)x, (float)y, &pt, octaves, baseFreq, baseAmp, lacunarity, gain);
+            f[x + y*W] = n;
+            if (n < hmin) hmin = n;
+            if (n > hmax) hmax = n;
+        }
+    }
+
+    // 2) normalize to [0,1]
+    float inv = (hmax > hmin) ? 1.0f / (hmax - hmin) : 1.0f;
+    for (int i=0; i<W*H; ++i) {
+        float h = (f[i] - hmin) * inv;          // [0,1]
+
+        // 3) optional contrast around 0.5 (k>1 boosts peaks/valleys)
+        h = 0.5f + (h - 0.5f) * contrast;
+        if (h < 0.0f) h = 0.0f; if (h > 1.0f) h = 1.0f;
+
+        // 4) optional gamma ( <1 = lift peaks, >1 = deepen valleys )
+        if (gammaCurve > 0.0f)
+            h = powf(h, gammaCurve);
+
+        t->imageData[i] = (unsigned char)lrintf(h * 255.0f);
+    }
+
+    free(f);
+}
 
 // --------------------- Height sampling helpers ---------------------
 static inline float luminance_u8(unsigned char r, unsigned char g, unsigned char b)
@@ -84,10 +218,11 @@ static inline float sampleHeight(TextureData* tex, int x, int z)
 }
 
 // --------------------- Model builder ---------------------
-static Model* GenerateTerrain(TextureData* tex)
+static Model* GenerateTerrainWithStride(TextureData* tex, int stride)
 {
-    const int W = tex->width;
-    const int H = tex->height;
+    const int W0 = tex->width, H0 = tex->height;
+    const int W  = (W0-1)/stride + 1;
+    const int H  = (H0-1)/stride + 1;
 
     const int vertexCount   = W * H;
     const int triangleCount = (W - 1) * (H - 1) * 2;
@@ -98,85 +233,83 @@ static Model* GenerateTerrain(TextureData* tex)
     vec2* uvs       = (vec2*)malloc(sizeof(vec2) * vertexCount);
     GLuint* indices = (GLuint*)malloc(sizeof(GLuint) * indexCount);
 
-    if (!positions || !normals || !uvs || !indices)
+    const float originX = -0.5f * (W - 1) * CELL_SIZE_X * stride;
+    const float originZ = -0.5f * (H - 1) * CELL_SIZE_Z * stride;
+
+    for (int z=0; z<H; ++z) for (int x=0; x<W; ++x)
     {
-        fprintf(stderr, "Out of memory\n"); exit(1);
+        int tx = x*stride; if (tx > W0-1) tx = W0-1;
+        int tz = z*stride; if (tz > H0-1) tz = H0-1;
+        int i = x + z*W;
+
+        float h = sampleHeight(tex, tx, tz) * HEIGHT_SCALE;
+
+        positions[i].x = originX + x * CELL_SIZE_X * stride;
+        positions[i].y = h;
+        positions[i].z = originZ + z * CELL_SIZE_Z * stride;
+
+        uvs[i].x = (float)tx / (float)(W0 - 1);
+        uvs[i].y = (float)tz / (float)(H0 - 1);
     }
 
-    // Center the grid around origin in XZ
-    const float originX = -0.5f * (W - 1) * CELL_SIZE_X;
-    const float originZ = -0.5f * (H - 1) * CELL_SIZE_Z;
-
-    // Build positions + UVs
-    for (int z = 0; z < H; ++z)
+    for (int z=0; z<H; ++z) for (int x=0; x<W; ++x)
     {
-        for (int x = 0; x < W; ++x)
-        {
-            const int i = x + z * W;
-            float h = sampleHeight(tex, x, z) * HEIGHT_SCALE;
+        int tx = x*stride, tz = z*stride;
+        float hL = sampleHeight(tex, tx - stride, tz) * HEIGHT_SCALE;
+        float hR = sampleHeight(tex, tx + stride, tz) * HEIGHT_SCALE;
+        float hD = sampleHeight(tex, tx, tz - stride) * HEIGHT_SCALE;
+        float hU = sampleHeight(tex, tx, tz + stride) * HEIGHT_SCALE;
 
-            positions[i].x = originX + x * CELL_SIZE_X;
-            positions[i].y = h;
-            positions[i].z = originZ + z * CELL_SIZE_Z;
+        float dx = (hR - hL) / (2.0f * CELL_SIZE_X * stride);
+        float dz = (hU - hD) / (2.0f * CELL_SIZE_Z * stride);
 
-            // normalized UVs (0..1); change scaling to tile textures if you like
-            uvs[i].x = (float)x / (float)(W - 1);
-            uvs[i].y = (float)z / (float)(H - 1);
-        }
+        normals[x + z*W] = Normalize(SetVector(-dx, 1.0f, -dz));
     }
 
-    // Compute normals by central differences
-    // dh/dx ~ (h(x+1,z) - h(x-1,z)) / (2*CELL_SIZE)
-    // dh/dz ~ (h(x,z+1) - h(x,z-1)) / (2*CELL_SIZE)
-    for (int z = 0; z < H; ++z)
+    int k=0;
+    for (int z=0; z<H-1; ++z) for (int x=0; x<W-1; ++x)
     {
-        for (int x = 0; x < W; ++x)
-        {
-            float hL = sampleHeight(tex, x-1, z) * HEIGHT_SCALE;
-            float hR = sampleHeight(tex, x+1, z) * HEIGHT_SCALE;
-            float hD = sampleHeight(tex, x, z-1) * HEIGHT_SCALE;
-            float hU = sampleHeight(tex, x, z+1) * HEIGHT_SCALE;
-
-            float dhdx = (hR - hL) / (2.0f * CELL_SIZE_X);
-            float dhdz = (hU - hD) / (2.0f * CELL_SIZE_Z);
-
-            // The surface can be represented by y = h(x,z); a normal is cross(d/dx, d/dz)
-            vec3 n = SetVector(-dhdx, 1.0f, -dhdz);
-            n = Normalize(n);
-            normals[x + z * W] = n;
-        }
+        int v0 =  x    +  z    * W;
+        int v1 = (x+1) +  z    * W;
+        int v2 =  x    + (z+1) * W;
+        int v3 = (x+1) + (z+1) * W;
+        indices[k++] = v0; indices[k++] = v2; indices[k++] = v1;
+        indices[k++] = v1; indices[k++] = v2; indices[k++] = v3;
     }
 
-    // Build indices (two triangles per cell)
-    int k = 0;
-    for (int z = 0; z < H - 1; ++z)
-    {
-        for (int x = 0; x < W - 1; ++x)
-        {
-            int v0 =  x    +  z    * W;
-            int v1 = (x+1) +  z    * W;
-            int v2 =  x    + (z+1) * W;
-            int v3 = (x+1) + (z+1) * W;
-
-            // triangle 1: v0, v2, v1
-            indices[k++] = v0; indices[k++] = v2; indices[k++] = v1;
-            // triangle 2: v1, v2, v3
-            indices[k++] = v1; indices[k++] = v2; indices[k++] = v3;
-        }
-    }
-
-    // Upload to GPU
-    Model* model = LoadDataToModel(
-        positions,
-        normals,
-        uvs,
-        NULL,
-        indices,
-        vertexCount,
-        indexCount);
-
+    Model* m = LoadDataToModel(positions, normals, uvs, NULL, indices, vertexCount, indexCount);
     free(positions); free(normals); free(uvs); free(indices);
-    return model;
+    return m;
+}
+
+static void FreeHeightmap(TextureData* t) {
+    if (t->imageData) { free(t->imageData); t->imageData = NULL; }
+}
+
+static void RebuildTerrain(void)
+{
+    clock_t t0 = clock();
+
+    // 1) dispose previous CPU/GPU resources (if your framework has DeleteModel, call it)
+    if (terrainModel) {
+        // If you have DeleteModel(terrainModel); call it here.
+        terrainModel = NULL;
+    }
+    FreeHeightmap(&ttex);
+
+    // 2) regenerate heightmap once using current gParams
+    CreateProceduralHeightTexture(&ttex, W, H, seed,
+    octaves, baseFreq, baseAmp, lacunarity, gain,
+    contrast, gammaCurve);
+
+    int stride = 4;                 // try 2 first; 4 if you still see lag
+    terrainModel = GenerateTerrainWithStride(&ttex, stride);
+
+    clock_t t1 = clock();
+    double ms = 1000.0 * (double)(t1 - t0) / (double)CLOCKS_PER_SEC;
+    
+
+    glutPostRedisplay(); // ask GLUT to redraw once
 }
 
 // --------------------- App init/display ---------------------
@@ -196,21 +329,47 @@ void init(void)
     glUseProgram(program);
     printError("init shader");
     glUniformMatrix4fv(glGetUniformLocation(program, "projMatrix"), 1, GL_TRUE, projectionMatrix.m);
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUniform1i(glGetUniformLocation(program, "tex"), 0); // texture unit 0
 
     // Optional diffuse texture (for color); not required for height
     LoadTGATextureSimple(DIFFUSE_TGA, &texDiffuse);
 
     // Heightmap
-    if (!LoadTGATextureData(HEIGHTMAP_TGA, &ttex))
-    {
-        fprintf(stderr, "Failed to load %s\n", HEIGHTMAP_TGA);
-        exit(1);
-    }
+  
+    // Pick resolution + FBM params you like
+    
+
+    CreateProceduralHeightTexture(&ttex, W, H, seed,
+    octaves, baseFreq, baseAmp, lacunarity, gain,
+    contrast, gammaCurve);
+
+    sgCreateSlider(-1, -1, 200, &baseFreq, 0.0005, 0.01);
+    sgCreateDisplayFloat(-1, -1, "baseFreq: ", &baseFreq);
+
+    // HEIGHT_SCALE: vertical exaggeration (height in world units)
+    sgCreateSlider(-1, -1, 200, &HEIGHT_SCALE, 20.0, 400.0);
+    sgCreateDisplayFloat(-1, -1, "HEIGHT_SCALE: ", &HEIGHT_SCALE);
+
+    // contrast: exaggerates peaks/valleys by pushing away from midgray
+    sgCreateSlider(-1, -1, 200, &contrast, 0.5, 3.0);
+    sgCreateDisplayFloat(-1, -1, "contrast: ", &contrast);
+
+    // gammaCurve: shifts brightness curve (<1 = higher peaks, >1 = deeper valleys)
+    sgCreateSlider(-1, -1, 200, &gammaCurve, 0.5, 1.5);
+    sgCreateDisplayFloat(-1, -1, "gammaCurve: ", &gammaCurve);
+
+    sgSetFrameColor(0,0,0);
+    sgSetBackgroundColor(1, 1, 1, 0.5);
+    sgSetTextColor(0, 0, 0);
+
+// Build terrain from heightmap (unchanged)
+    int stride = 4;                 // try 2 first; 4 if you still see lag
+    terrainModel = GenerateTerrainWithStride(&ttex, stride);
     printf("Heightmap: %dx%d, bpp=%d\n", ttex.width, ttex.height, ttex.bpp);
 
-    // Build terrain from heightmap
-    terrainModel = GenerateTerrain(&ttex);
     printError("init terrain");
 
     printf("Note: DrawModel may warn about inNormal if the compiler optimizes it away; that's fine.\n");
@@ -280,13 +439,67 @@ void display(void)
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texDiffuse);
 
+     
+
     DrawModel(terrainModel, program, "inPosition", "inNormal", "inTexCoord");
+    
+    sgDraw();
 
     glutSwapBuffers();
 }
 
-void mouse(int x, int y) { (void)x; (void)y; }
+void mouse(int button, int state, int x, int y)
+{
+    sgMouse(state, x, y);;
+    
+    
+    glutPostRedisplay();
+}
 
+void drag(int x, int y)
+{
+    sgMouseDrag(x, y);
+    glutPostRedisplay();
+}
+
+void Reshape(int h, int v)
+{
+	glViewport(0, 0, h, v);
+	gWidth = h;
+	gHeight = v;
+}
+
+// Example of user controllable parameter
+float someValue = 0.0;
+
+void Key(unsigned char key,
+         __attribute__((unused)) int x,
+         __attribute__((unused)) int y)
+{
+    switch (key)
+    {
+        case '+':
+            RebuildTerrain();
+            break;
+
+        case '-':
+        {
+            // New block braces here!
+            uint32_t s = (uint32_t)glutGet(GLUT_ELAPSED_TIME);
+            s ^= (uint32_t)rand();
+            s ^= (s << 13);
+            s ^= (s >> 17);
+            s ^= (s << 5);
+            seed = s;
+            RebuildTerrain();
+            break;
+        }
+
+        case 0x1b:  // Escape
+            exit(0);
+            break;
+    }
+}
 int main(int argc, char **argv)
 {
     glutInit(&argc, argv);
@@ -294,10 +507,16 @@ int main(int argc, char **argv)
     glutInitContextVersion(3, 2);
     glutInitWindowSize(900, 700);
     glutCreateWindow("TGA Heightmap Terrain");
+
     glutDisplayFunc(display);
+   
+    glutRepeatingTimer(20); // Should match the screen synch
+    glutReshapeFunc(Reshape);
+    glutKeyboardFunc(Key);
+    glutMouseFunc(mouse);
+    glutMotionFunc(drag);
+
     init();
-    glutRepeatingTimer(20);
-    glutPassiveMotionFunc(mouse);
     glutMainLoop();
     return 0;
 }

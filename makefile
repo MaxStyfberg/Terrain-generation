@@ -1,14 +1,9 @@
+# set this variable to the director in which you saved the common files
 commondir = ../common/
 
-all :  lab1-1 project
+all: project.cpp $(commondir)LoadTGA.c SpriteLight.c $(commondir)VectorUtils4.h $(commondir)GL_utilities.c $(commondir)Linux/MicroGlut.c
+	g++ -Wall -o project -I$(commondir) $(commondir)LoadTGA.c $(commondir)GL_utilities.c $(commondir)Linux/MicroGlut.c SpriteLight.c project.cpp SimpleGUI.c -I../common/Linux -DGL_GLEXT_PROTOTYPES -lXt -lX11 -lGL -lm
 
-lab1-1: lab1-1.cpp ../common/GL_utilities.c ../common/LoadTGA.c ../common/Linux/MicroGlut.c ../common/VectorUtils4.h ../common/LittleOBJLoader.h
-	g++ -Wall -o lab1-1 -DGL_GLEXT_PROTOTYPES lab1-1.cpp ../common/GL_utilities.c ../common/LoadTGA.c ../common/Linux/MicroGlut.c -I../common -I../common/Linux -lXt -lX11 -lm -lGL
-
-project: project.cpp ../common/GL_utilities.c ../common/LoadTGA.c ../common/Linux/MicroGlut.c ../common/VectorUtils4.h ../common/LittleOBJLoader.h
-	g++ -Wall -o project -DGL_GLEXT_PROTOTYPES project.cpp ../common/GL_utilities.c ../common/LoadTGA.c ../common/Linux/MicroGlut.c -I../common -I../common/Linux -lXt -lX11 -lm -lGL
-
-clean :
-	rm lab1-1
-	rm project
+clean:
+	rm -f project
 
