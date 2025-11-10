@@ -34,7 +34,10 @@ typedef struct {
 float HEIGHT_SCALE = 100.0f;   // world units for height = 1.0
 static const float CELL_SIZE_X    = 1.0f;
 static const float CELL_SIZE_Z    = 1.0f;    // world distance between adjacent height samples
-static const char* DIFFUSE_TGA   = "Texture_4_Diffuse2.tga"; // any color texture to visualize UVs
+static const char* SAND  = "Texture_4_Diffuse2.tga"; // any color texture to visualize UVs
+static const char* ROCK  = "Texture_2_Diffuse.tga"; // any color texture to visualize UVs
+static const char* GRASS  = "Texture_11_Diffuse.tga"; // any color texture to visualize UVs
+static const char* SNOW  = "snow1.tga"; // any color texture to visualize UVs
 int   W = 512, H = 512;         // was 1024 -> lighten the mesh (see perf section)
 uint32_t seed = 1337u;
 int   octaves     = 6;
@@ -48,7 +51,10 @@ float gammaCurve  = 0.85f;      // <1 lifts highs; >1 deepens lows
 // --------------------- Globals ------------------------
 mat4 projectionMatrix;
 GLuint program = 0;
-GLuint texDiffuse = 0;
+GLuint tex = 0;
+GLuint tex1 = 0;
+GLuint tex2 = 0;
+GLuint tex3 = 0;
 
 Model* terrainModel = NULL;
 TextureData ttex; // heightmap data
@@ -333,9 +339,15 @@ void init(void)
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUniform1i(glGetUniformLocation(program, "tex"), 0); // texture unit 0
+    glUniform1i(glGetUniformLocation(program, "tex1"), 1); // texture unit 0
+    glUniform1i(glGetUniformLocation(program, "tex2"), 2); // texture unit 0
+    glUniform1i(glGetUniformLocation(program, "tex3"), 3); // texture unit 0
 
     // Optional diffuse texture (for color); not required for height
-    LoadTGATextureSimple(DIFFUSE_TGA, &texDiffuse);
+    LoadTGATextureSimple(SAND, &tex);
+    LoadTGATextureSimple(ROCK, &tex1);
+    LoadTGATextureSimple(GRASS, &tex2);
+    LoadTGATextureSimple(SNOW, &tex3);
 
     // Heightmap
   
@@ -433,11 +445,24 @@ void display(void)
 	total = worldToView * modelToWorld;
 	glUniformMatrix4fv(glGetUniformLocation(program, "mdlMatrix"), 1, GL_TRUE, total.m);
 
+    vec4 up4 = worldToView * vec4(0.0f, 1.0f, 0.0f, 0.0f);
+    vec3 uUpView = Normalize(SetVector(up4.x, up4.y, up4.z));
+    glUniform3f(glGetUniformLocation(program, "uUp"), uUpView.x, uUpView.y, uUpView.z);
+
     // Light slightly tilted
     glUniform3f(glGetUniformLocation(program, "uLightDir"), 0.4f, 1.0f, 0.3f);
 
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texDiffuse);
+    glBindTexture(GL_TEXTURE_2D, tex);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex1);
+
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, tex2);
+
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, tex3);
 
      
 
