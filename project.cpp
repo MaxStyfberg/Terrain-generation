@@ -30,6 +30,15 @@
 typedef struct {
     unsigned char p[512]; // permutation table duplicated
 } PermTable;
+
+typedef struct
+{
+    float* heights;  /* size = n * n */
+    int n;           /* grid size (assume square: n = W = H) */
+} HeightField;
+
+HeightField gHeightField;
+
 // --------------------- Tweakables ---------------------
 float HEIGHT_SCALE = 100.0f;   // world units for height = 1.0
 static const float CELL_SIZE_X    = 1.0f;
@@ -288,6 +297,132 @@ static Model* GenerateTerrainWithStride(TextureData* tex, int stride)
     return m;
 }
 
+static inline float HF_GetHeight(const HeightField* hf, int i, int j)
+{
+    return hf->heights[i * hf->n + j];
+}
+
+static inline void HF_SetHeight(HeightField* hf, int i, int j, float h)
+{
+    hf->heights[i * hf->n + j] = h;
+}
+
+static void HF_Init(HeightField* hf, int n)
+{
+    hf->n = n;
+    hf->heights = (float*)malloc(sizeof(float) * n * n);
+}
+
+static void HF_Free(HeightField* hf)
+{
+    if (hf->heights)
+    {
+        free(hf->heights);
+        hf->heights = NULL;
+        hf->n = 0;
+    }
+}
+
+/* 8-neighborhood offsets (N, NE, E, SE, S, SW, W, NW) */
+static const int dx8[8] = { 0, 1, 1, 1, 0,-1,-1,-1 };
+static const int dz8[8] = { 1, 1, 0,-1,-1,-1, 0, 1 };
+
+/* distance factors (1 for straight, sqrt(2) for diagonal) */
+static const float length8[8] = {
+    1.0f, 1.41421356f, 1.0f, 1.41421356f,
+    1.0f, 1.41421356f, 1.0f, 1.41421356f
+};
+
+static inline void HF_Remove(HeightField* hf, int i, int j, float amount)
+{
+    float h = HF_GetHeight(hf, i, j) - amount;
+    HF_SetHeight(hf, i, j, h);
+}
+
+static inline void HF_Add(HeightField* hf, int i, int j, float amount)
+{
+    float h = HF_GetHeight(hf, i, j) + amount;
+    HF_SetHeight(hf, i, j, h);
+}
+
+static void BuildHeightFieldFromTexture(TextureData* tex, HeightField* hf)
+{
+    int n = (int)tex->width;
+    if ((int)tex->height < n)
+        n = (int)tex->height;
+
+    HF_Free(hf);
+    HF_Init(hf, n);
+
+    for (int j = 0; j < n; ++j)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            float h01 = sampleHeight(tex, i, j);  /* 0..1 */
+            HF_SetHeight(hf, i, j, h01 * HEIGHT_SCALE);
+        }
+    }
+}
+
+
+void ThermalErosionStep(HeightField* hf)
+{
+    const float tanThresholdAngle = 0.6f;    /* ~33° */
+    const float cellSize = CELL_SIZE_X;      /* assume X and Z same */
+
+    int n = hf->n;
+
+    /* Optional: work from a copy to avoid feedback within same iteration */
+    HeightField original;
+    HF_Init(&original, n);
+    memcpy(original.heights, hf->heights, sizeof(float) * n * n);
+
+    for (int i = 0; i < n; ++i)
+    {
+        for (int j = 0; j < n; ++j)
+        {
+            float zp = HF_GetHeight(&original, i, j);
+
+            int iSteepest = -1, jSteepest = -1;
+            float bestSlope = 0.0f;
+
+            for (int k = 0; k < 8; ++k)
+            {
+                int in = i + dx8[k];
+                int jn = j + dz8[k];
+
+                if (in < 0 || in >= n || jn < 0 || jn >= n)
+                    continue;
+
+                float zn = HF_GetHeight(&original, in, jn);
+                float zDiff = zp - zn;
+
+                if (zDiff <= 0.0f)
+                    continue;
+
+                /* slope = height difference / (horizontal distance) */
+                float slope = zDiff / (cellSize * length8[k]);
+
+                if (slope > bestSlope)
+                {
+                    bestSlope = slope;
+                    iSteepest = in;
+                    jSteepest = jn;
+                }
+            }
+
+            if (iSteepest >= 0 && bestSlope > tanThresholdAngle)
+            {
+                float amount = 0.1f;  /* tweak */
+                HF_Remove(hf, i, j, amount);
+                HF_Add(hf, iSteepest, jSteepest, amount);
+            }
+        }
+    }
+
+    HF_Free(&original);
+}
+
 static void FreeHeightmap(TextureData* t) {
     if (t->imageData) { free(t->imageData); t->imageData = NULL; }
 }
@@ -308,6 +443,8 @@ static void RebuildTerrain(void)
     octaves, baseFreq, baseAmp, lacunarity, gain,
     contrast, gammaCurve);
 
+    BuildHeightFieldFromTexture(&ttex, &gHeightField);
+
     int stride = 4;                 // try 2 first; 4 if you still see lag
     terrainModel = GenerateTerrainWithStride(&ttex, stride);
 
@@ -316,6 +453,27 @@ static void RebuildTerrain(void)
     
 
     glutPostRedisplay(); // ask GLUT to redraw once
+}
+
+static void HeightFieldToTexture(const HeightField* hf, TextureData* tex)
+{
+    int n = hf->n;
+    int w = (int)tex->width;
+
+    for (int j = 0; j < n; ++j)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            float hWorld = HF_GetHeight(hf, i, j);  /* world units */
+            float h01 = hWorld / HEIGHT_SCALE;      /* back to 0..1 */
+
+            if (h01 < 0.0f) h01 = 0.0f;
+            if (h01 > 1.0f) h01 = 1.0f;
+
+            int idx = i + j * w;
+            tex->imageData[idx] = (unsigned char)lrintf(h01 * 255.0f);
+        }
+    }
 }
 
 // --------------------- App init/display ---------------------
@@ -357,6 +515,8 @@ void init(void)
     CreateProceduralHeightTexture(&ttex, W, H, seed,
     octaves, baseFreq, baseAmp, lacunarity, gain,
     contrast, gammaCurve);
+
+    BuildHeightFieldFromTexture(&ttex, &gHeightField);
 
     sgCreateSlider(-1, -1, 200, &baseFreq, 0.0005, 0.01);
     sgCreateDisplayFloat(-1, -1, "baseFreq: ", &baseFreq);
@@ -519,6 +679,29 @@ void Key(unsigned char key,
             RebuildTerrain();
             break;
         }
+        case 'r':
+        {
+            int iterations = 100;   /* tweak for more/less erosion */
+            int iter;
+            for (iter = 0; iter < iterations; ++iter)
+                ThermalErosionStep(&gHeightField);
+
+            HeightFieldToTexture(&gHeightField, &ttex);
+
+            /* rebuild mesh from updated texture */
+            if (terrainModel)
+            {
+                /* if you have a DeleteModel(terrainModel); call it here */
+                terrainModel = NULL;
+            }
+            {
+                int stride = 4;
+                terrainModel = GenerateTerrainWithStride(&ttex, stride);
+            }
+
+            glutPostRedisplay();
+            break;
+        }
 
         case 0x1b:  // Escape
             exit(0);
@@ -545,3 +728,4 @@ int main(int argc, char **argv)
     glutMainLoop();
     return 0;
 }
+
