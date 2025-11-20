@@ -47,7 +47,7 @@ static const char* SAND  = "Texture_4_Diffuse2.tga"; // any color texture to vis
 static const char* ROCK  = "Texture_2_Diffuse.tga"; // any color texture to visualize UVs
 static const char* GRASS  = "Texture_11_Diffuse.tga"; // any color texture to visualize UVs
 static const char* SNOW  = "snow1.tga"; // any color texture to visualize UVs
-int   W = 512, H = 512;         // was 1024 -> lighten the mesh (see perf section)
+int   W = 1024, H = 1024;         // was 1024 -> lighten the mesh (see perf section)
 uint32_t seed = 1337u;
 int   octaves     = 6;
 float baseFreq    = 0.0045f;
@@ -60,12 +60,15 @@ float gammaCurve  = 0.85f;      // <1 lifts highs; >1 deepens lows
 // --------------------- Globals ------------------------
 mat4 projectionMatrix;
 GLuint program = 0;
+GLuint program_sky;
 GLuint tex = 0;
 GLuint tex1 = 0;
 GLuint tex2 = 0;
 GLuint tex3 = 0;
+GLuint skyTex;
 
 Model* terrainModel = NULL;
+Model *sky;
 TextureData ttex; // heightmap data
 
 vec3 cameraPos = {0.0f, 5.0f, 8.0f};  // Camera's position
@@ -75,6 +78,10 @@ vec3 cameraUp = {0.0f, 1.0f, 0.0f}; // Up direction
 float yaw = -90.0f; // Left/right rotation
 float pitch = 0.0f; // Up/down rotation
 float cameraSpeed = 5.0f;
+
+float rotateX = 30;
+float rotateY = 8;
+float rotateZ = 0;
 
 static inline uint32_t xorshift32(uint32_t *s) {
     uint32_t x = *s;
@@ -490,6 +497,7 @@ void init(void)
 
     // Shader
     program = loadShaders("terrain.vert", "terrain.frag");
+    program_sky = loadShaders("sky.vert", "sky.frag");
     glUseProgram(program);
     printError("init shader");
     glUniformMatrix4fv(glGetUniformLocation(program, "projMatrix"), 1, GL_TRUE, projectionMatrix.m);
@@ -500,6 +508,7 @@ void init(void)
     glUniform1i(glGetUniformLocation(program, "tex1"), 1); // texture unit 0
     glUniform1i(glGetUniformLocation(program, "tex2"), 2); // texture unit 0
     glUniform1i(glGetUniformLocation(program, "tex3"), 3); // texture unit 0
+   
 
     // Optional diffuse texture (for color); not required for height
     LoadTGATextureSimple(SAND, &tex);
@@ -507,6 +516,30 @@ void init(void)
     LoadTGATextureSimple(GRASS, &tex2);
     LoadTGATextureSimple(SNOW, &tex3);
 
+    glDisable(GL_DEPTH_TEST);
+	glDisable(GL_CULL_FACE);
+	   
+    glUseProgram(program_sky);
+
+    LoadTGATextureSimple("Daylight Box UV.tga", &skyTex);
+
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, skyTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // (optional but nice)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    glUniform1i(glGetUniformLocation(program_sky, "skyTex"), 4);
+	
+     glUniformMatrix4fv(glGetUniformLocation(program_sky, "projMatrix"), 1, 
+GL_TRUE, projectionMatrix.m);
+    
+
+    glUseProgram(program);
+    glEnable(GL_DEPTH_TEST);
+	glDisable(GL_CULL_FACE);
     // Heightmap
   
     // Pick resolution + FBM params you like
@@ -517,6 +550,8 @@ void init(void)
     contrast, gammaCurve);
 
     BuildHeightFieldFromTexture(&ttex, &gHeightField);
+
+    sky = LoadModel("skybox-full-tweaked.obj");
 
     sgCreateSlider(-1, -1, 200, &baseFreq, 0.0005, 0.01);
     sgCreateDisplayFloat(-1, -1, "baseFreq: ", &baseFreq);
@@ -602,7 +637,39 @@ void display(void)
                          cameraPos.x + cameraFront.x, cameraPos.y + cameraFront.y, cameraPos.z + cameraFront.z,
                          cameraUp.x, cameraUp.y, cameraUp.z);
 	modelToWorld = IdentityMatrix();
+    mat4 trans;
+    glUseProgram(program_sky);
+
+	// We must disable depth test and culling.
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_CULL_FACE);
+
+	// We acttivate and load the sky texture.
+	glActiveTexture(GL_TEXTURE4);
+	glBindTexture(GL_TEXTURE_2D, skyTex);
+
+	// We reverse the camera matri
+
+     glUniformMatrix4fv(glGetUniformLocation(program_sky, "view"), 1, 
+     GL_TRUE, worldToView.m);
+
+    
+	// Then we let the skybox translate with the camera instead, but keep the rotation
+    trans = T(cameraPos.x,cameraPos.y,cameraPos.z);
+
+	glUniformMatrix4fv(glGetUniformLocation(program_sky, "total"), 1, GL_TRUE, trans.m);
+	
+	// Then we draw the object with the given texture.
+	DrawModel(sky, program_sky, "in_Position", "in_Normal", "inTexCoord");
+    glActiveTexture(GL_TEXTURE0);
+	// Then we reset to previous values.
+	glEnable(GL_DEPTH_TEST);
+	glDisable(GL_CULL_FACE);
+    
+    glUseProgram(program);
 	total = worldToView * modelToWorld;
+
+    
 	glUniformMatrix4fv(glGetUniformLocation(program, "mdlMatrix"), 1, GL_TRUE, total.m);
 
     vec4 up4 = worldToView * vec4(0.0f, 1.0f, 0.0f, 0.0f);
@@ -629,6 +696,8 @@ void display(void)
     DrawModel(terrainModel, program, "inPosition", "inNormal", "inTexCoord");
     
     sgDraw();
+
+     
 
     glutSwapBuffers();
 }
