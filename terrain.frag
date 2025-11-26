@@ -71,7 +71,7 @@ void main()
     // (Assumes camera upright; for full correctness, pass world-space N or an up vector)
     float slope = 1.0 - abs(dot(N, normalize(uUp)));
     float snowH = smoothstep(snowStart, snowFull, hN);
-    float snowSlope = smoothstep(0.6, 0.9, 1.0 - slope); // tweak 0.2/0.6 to taste
+    float snowSlope = smoothstep(0.7, 0.9, 1.0 - slope); 
     // Snow mask by height (smooth ramp)
     float snowW = snowH * snowSlope;
     snowW = 0.75 * pow(saturate(snowW), 1.5);

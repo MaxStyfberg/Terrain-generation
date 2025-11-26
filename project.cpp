@@ -39,6 +39,8 @@ typedef struct
 
 HeightField gHeightField;
 
+const int initWidth=900, initHeight=700;
+
 // --------------------- Tweakables ---------------------
 float HEIGHT_SCALE = 100.0f;   // world units for height = 1.0
 static const float CELL_SIZE_X    = 1.0f;
@@ -47,7 +49,7 @@ static const char* SAND  = "Texture_4_Diffuse2.tga"; // any color texture to vis
 static const char* ROCK  = "Texture_2_Diffuse.tga"; // any color texture to visualize UVs
 static const char* GRASS  = "Texture_11_Diffuse.tga"; // any color texture to visualize UVs
 static const char* SNOW  = "snow1.tga"; // any color texture to visualize UVs
-int   W = 1024, H = 1024;         // was 1024 -> lighten the mesh (see perf section)
+int   W = 512, H = 512;         // was 1024 -> lighten the mesh (see perf section)
 uint32_t seed = 1337u;
 int   octaves     = 6;
 float baseFreq    = 0.0045f;
@@ -61,6 +63,8 @@ float gammaCurve  = 0.85f;      // <1 lifts highs; >1 deepens lows
 mat4 projectionMatrix;
 GLuint program = 0;
 GLuint program_sky;
+GLuint phongshader;
+FBOstruct *fbo1, *fbo2;
 GLuint tex = 0;
 GLuint tex1 = 0;
 GLuint tex2 = 0;
@@ -71,7 +75,7 @@ Model* terrainModel = NULL;
 Model *sky;
 TextureData ttex; // heightmap data
 
-vec3 cameraPos = {0.0f, 5.0f, 8.0f};  // Camera's position
+vec3 cameraPos = {0.0f, 150.0f, 8.0f};  // Camera's position
 vec3 cameraFront = {0.0f, 0.0f, -1.0f}; // Direction camera is facing
 vec3 cameraUp = {0.0f, 1.0f, 0.0f}; // Up direction
 
@@ -314,6 +318,14 @@ static inline void HF_SetHeight(HeightField* hf, int i, int j, float h)
     hf->heights[i * hf->n + j] = h;
 }
 
+float HF_GetCenterHeight(const HeightField* hf)
+{
+    int n = hf->n;
+    int cx = n / 2;
+    int cz = n / 2;
+    return HF_GetHeight(hf, cx, cz);  // already in world units
+}
+
 static void HF_Init(HeightField* hf, int n)
 {
     hf->n = n;
@@ -483,6 +495,67 @@ static void HeightFieldToTexture(const HeightField* hf, TextureData* tex)
     }
 }
 
+static void MeteorCrash()
+{
+    int n = gHeightField.n;
+
+    // 1) impact at the center of the heightfield
+    int cx = n / 2;
+    int cz = n / 2;
+
+    float centerHeight = HF_GetHeight(&gHeightField, cx, cz);
+    vec3 centerPos = { 0.0f, centerHeight, 0.0f };
+    printf("Meteor impact at world = (%f, %f, %f)\n",
+           centerPos.x, centerPos.y, centerPos.z);
+
+    // 2) crater parameters (tweak these)
+    float craterRadiusWorld = 100.0f; // world units (same units as your terrain)
+    float craterDepth       = 50.0f; // how deep the center is carved
+
+    float cellSize = CELL_SIZE_X;    // assume X == Z
+    float craterRadiusCells = craterRadiusWorld / cellSize;
+    float r2 = craterRadiusCells * craterRadiusCells;
+
+    // 3) carve crater in heightfield (simple bowl shape)
+    for (int j = 0; j < n; ++j)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            float dx = (float)(i - cx);
+            float dz = (float)(j - cz);
+            float dist2 = dx*dx + dz*dz;
+
+            if (dist2 < r2)
+            {
+                float dist = sqrtf(dist2);
+                float t = dist / craterRadiusCells;   // 0 at center, 1 at rim
+                float falloff = 1.0f - t;             // linear
+                // smooth it a bit (smoothstep)
+                falloff = 1.0f - (t * t);
+
+                float h = HF_GetHeight(&gHeightField, i, j);
+                h -= craterDepth * falloff;           // carve down
+                HF_SetHeight(&gHeightField, i, j, h);
+            }
+        }
+    }
+
+    // 4) copy modified heights back into the 0..255 texture
+    HeightFieldToTexture(&gHeightField, &ttex);
+
+    // 5) rebuild the terrain mesh from updated texture
+    if (terrainModel)
+    {
+        // If you have a real DeleteModel(terrainModel); call it here instead of just NULL.
+        terrainModel = NULL;
+    }
+
+    int stride = 4; // same stride you used elsewhere
+    terrainModel = GenerateTerrainWithStride(&ttex, stride);
+
+    glutPostRedisplay();
+}
+
 // --------------------- App init/display ---------------------
 void init(void)
 {
@@ -498,9 +571,13 @@ void init(void)
     // Shader
     program = loadShaders("terrain.vert", "terrain.frag");
     program_sky = loadShaders("sky.vert", "sky.frag");
+    phongshader = loadShaders("phong.vert", "phong.frag"); 
     glUseProgram(program);
     printError("init shader");
     glUniformMatrix4fv(glGetUniformLocation(program, "projMatrix"), 1, GL_TRUE, projectionMatrix.m);
+    
+    fbo1 = initFBO(initWidth, initHeight, 0);
+	fbo2 = initFBO(initWidth, initHeight, 0);
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -533,8 +610,7 @@ void init(void)
 
     glUniform1i(glGetUniformLocation(program_sky, "skyTex"), 4);
 	
-     glUniformMatrix4fv(glGetUniformLocation(program_sky, "projMatrix"), 1, 
-GL_TRUE, projectionMatrix.m);
+     glUniformMatrix4fv(glGetUniformLocation(program_sky, "projMatrix"), 1, GL_TRUE, projectionMatrix.m);
     
 
     glUseProgram(program);
@@ -554,19 +630,19 @@ GL_TRUE, projectionMatrix.m);
     sky = LoadModel("skybox-full-tweaked.obj");
 
     sgCreateSlider(-1, -1, 200, &baseFreq, 0.0005, 0.01);
-    sgCreateDisplayFloat(-1, -1, "baseFreq: ", &baseFreq);
+    sgCreateDisplayFloat(-1, -1, "Basefreq: ", &baseFreq);
 
     // HEIGHT_SCALE: vertical exaggeration (height in world units)
     sgCreateSlider(-1, -1, 200, &HEIGHT_SCALE, 20.0, 400.0);
-    sgCreateDisplayFloat(-1, -1, "HEIGHT_SCALE: ", &HEIGHT_SCALE);
+    sgCreateDisplayFloat(-1, -1, "Heightscale: ", &HEIGHT_SCALE);
 
     // contrast: exaggerates peaks/valleys by pushing away from midgray
     sgCreateSlider(-1, -1, 200, &contrast, 0.5, 3.0);
-    sgCreateDisplayFloat(-1, -1, "contrast: ", &contrast);
+    sgCreateDisplayFloat(-1, -1, "Contrast: ", &contrast);
 
     // gammaCurve: shifts brightness curve (<1 = higher peaks, >1 = deeper valleys)
     sgCreateSlider(-1, -1, 200, &gammaCurve, 0.5, 1.5);
-    sgCreateDisplayFloat(-1, -1, "gammaCurve: ", &gammaCurve);
+    sgCreateDisplayFloat(-1, -1, "Gammacurve: ", &gammaCurve);
 
     sgSetFrameColor(0,0,0);
     sgSetBackgroundColor(1, 1, 1, 0.5);
@@ -771,6 +847,11 @@ void Key(unsigned char key,
             glutPostRedisplay();
             break;
         }
+        case 'l':
+        {
+            MeteorCrash();
+            break;
+        }
 
         case 0x1b:  // Escape
             exit(0);
@@ -782,7 +863,7 @@ int main(int argc, char **argv)
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_DEPTH);
     glutInitContextVersion(3, 2);
-    glutInitWindowSize(900, 700);
+    glutInitWindowSize(initWidth, initHeight);
     glutCreateWindow("TGA Heightmap Terrain");
 
     glutDisplayFunc(display);
