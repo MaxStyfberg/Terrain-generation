@@ -32,10 +32,7 @@ float noise(vec2 p){
 // ----------------- main -----------------
 void main()
 {
-    // lighting (simple lambert + ambient)
     vec3 N = normalize(vN);
-    float ndl = max(dot(N, normalize(uLightDir)), 0.0);
-    float shade = 0.15 + 0.85 * ndl;
 
     // ---- parameters you’ll likely tweak ----
     float hMin = 0.0;     // terrain lowest Y in model space
@@ -118,5 +115,5 @@ void main()
                   grassW * grassTex +
                   snowW  * snowTex;
 
-    outColor = vec4(albedo * shade, 1.0);
+    outColor = vec4(albedo, 1.0);
 }

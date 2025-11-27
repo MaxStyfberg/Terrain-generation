@@ -39,6 +39,31 @@ typedef struct
 
 HeightField gHeightField;
 
+GLfloat square[] = {
+							-1,-1,0,
+							-1,1, 0,
+							1,1, 0,
+							1,-1, 0};
+GLfloat squareTexCoord[] = {
+							 0, 0,
+							 0, 1,
+							 1, 1,
+							 1, 0};
+GLuint squareIndices[] = {0, 1, 2, 0, 2, 3};
+
+vec3 lightSourcesColorsArr[] = {vec3(1.0f, 1.0f, 1.0f) }; // White light
+
+GLint isDirectional[] = {1};
+
+
+vec3 lightSourcesDirectionsPositions[] = {
+    Normalize(SetVector(0.0f, 0.4f, -1.0f))   // from above, towards -Y, a bit from +X and -Z
+}; // White light along Z
+
+GLfloat specularExponent[] = {100.0, 200.0, 30.0};
+
+Model* squareModel;
+
 const int initWidth=900, initHeight=700;
 
 // --------------------- Tweakables ---------------------
@@ -64,7 +89,8 @@ mat4 projectionMatrix;
 GLuint program = 0;
 GLuint program_sky;
 GLuint phongshader;
-FBOstruct *fbo1, *fbo2;
+GLuint mergeshader;
+FBOstruct *fbo1, *fbo2, *fbo3;
 GLuint tex = 0;
 GLuint tex1 = 0;
 GLuint tex2 = 0;
@@ -572,12 +598,24 @@ void init(void)
     program = loadShaders("terrain.vert", "terrain.frag");
     program_sky = loadShaders("sky.vert", "sky.frag");
     phongshader = loadShaders("phong.vert", "phong.frag"); 
+    mergeshader = loadShaders("merge.vert", "merge.frag");
+    glUseProgram(mergeshader);
+    glUniform1i(glGetUniformLocation(mergeshader, "lightTex"), 0); // texture unit 0
+    glUniform1i(glGetUniformLocation(mergeshader, "albedoTex"),  1); // texture unit 1
+    glUniform1i(glGetUniformLocation(mergeshader, "skyTex"),    2);
+    
     glUseProgram(program);
     printError("init shader");
     glUniformMatrix4fv(glGetUniformLocation(program, "projMatrix"), 1, GL_TRUE, projectionMatrix.m);
     
     fbo1 = initFBO(initWidth, initHeight, 0);
 	fbo2 = initFBO(initWidth, initHeight, 0);
+    fbo3 = initFBO(initWidth, initHeight, 0); // skybox
+
+    squareModel = LoadDataToModel(
+			(vec3 *)square, NULL, (vec2 *)squareTexCoord, NULL,
+			squareIndices, 4, 6);
+
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -701,82 +739,138 @@ void moveCamera() {
 void display(void)
 {
     moveCamera();
+
+    // --- Common matrices ---
+    mat4 modelToWorld = IdentityMatrix();
+    mat4 worldToView = lookAt(
+        cameraPos.x, cameraPos.y, cameraPos.z,
+        cameraPos.x + cameraFront.x, cameraPos.y + cameraFront.y, cameraPos.z + cameraFront.z,
+        cameraUp.x, cameraUp.y, cameraUp.z);
+    modelToWorld = IdentityMatrix(); 
+    mat4 trans,total; 
+
+    useFBO(fbo3, 0L, 0L);
+    glViewport(0, 0, initWidth, initHeight);
+    glClearColor(0.0, 0.0, 0.0, 1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    mat4 total, modelToWorld, worldToView;
-    glUseProgram(program);
 
-    // Camera
-    vec3 cam = vec3(0, 5, 8);
-	vec3 lookAtPoint = vec3(2, 0, 2);
-	worldToView = lookAt(cameraPos.x, cameraPos.y, cameraPos.z,
-                         cameraPos.x + cameraFront.x, cameraPos.y + cameraFront.y, cameraPos.z + cameraFront.z,
-                         cameraUp.x, cameraUp.y, cameraUp.z);
-	modelToWorld = IdentityMatrix();
-    mat4 trans;
     glUseProgram(program_sky);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
 
-	// We must disable depth test and culling.
-	glDisable(GL_DEPTH_TEST);
-	glDisable(GL_CULL_FACE);
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, skyTex);
 
-	// We acttivate and load the sky texture.
-	glActiveTexture(GL_TEXTURE4);
-	glBindTexture(GL_TEXTURE_2D, skyTex);
+    glUniformMatrix4fv(glGetUniformLocation(program_sky, "view"),
+                       1, GL_TRUE, worldToView.m);
 
-	// We reverse the camera matri
+    trans = T(cameraPos.x, cameraPos.y, cameraPos.z);
+    glUniformMatrix4fv(glGetUniformLocation(program_sky, "total"),
+                       1, GL_TRUE, trans.m);
 
-     glUniformMatrix4fv(glGetUniformLocation(program_sky, "view"), 1, 
-     GL_TRUE, worldToView.m);
+    DrawModel(sky, program_sky, "in_Position", "in_Normal", "inTexCoord");
 
-    
-	// Then we let the skybox translate with the camera instead, but keep the rotation
-    trans = T(cameraPos.x,cameraPos.y,cameraPos.z);
-
-	glUniformMatrix4fv(glGetUniformLocation(program_sky, "total"), 1, GL_TRUE, trans.m);
-	
-	// Then we draw the object with the given texture.
-	DrawModel(sky, program_sky, "in_Position", "in_Normal", "inTexCoord");
     glActiveTexture(GL_TEXTURE0);
-	// Then we reset to previous values.
-	glEnable(GL_DEPTH_TEST);
-	glDisable(GL_CULL_FACE);
-    
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
     glUseProgram(program);
-	total = worldToView * modelToWorld;
 
+    total = worldToView * modelToWorld;
+
+    // ===========================================
+    // PASS 1: render lighting into fboLight (phong)
+    // ===========================================
+    useFBO(fbo1, 0L, 0L);
+    glViewport(0, 0, initWidth, initHeight);
+    glClearColor(0.0, 0.0, 0.0, 1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glUseProgram(phongshader);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
     
-	glUniformMatrix4fv(glGetUniformLocation(program, "mdlMatrix"), 1, GL_TRUE, total.m);
+    mat4 trans2 = T(0,0,0);
+    glUniformMatrix4fv(glGetUniformLocation(phongshader, "projectionMatrix"), 1, GL_TRUE, projectionMatrix.m);
+    glUniformMatrix4fv(glGetUniformLocation(phongshader, "view"), 1, GL_TRUE, worldToView.m);
+    glUniformMatrix4fv(glGetUniformLocation(phongshader, "total"), 1, GL_TRUE, trans2.m);
 
+    glUniform3fv(glGetUniformLocation(phongshader, "lightSourcesDirPosArr"), 4, &lightSourcesDirectionsPositions[0].x);
+    glUniform3fv(glGetUniformLocation(phongshader, "lightSourcesColorArr"), 4, &lightSourcesColorsArr[0].x);
+
+    glUniform1iv(glGetUniformLocation(phongshader, "isDirectional"), 4, isDirectional);
+    glUniform3fv(glGetUniformLocation(phongshader, "CamDir"), 1, &cameraPos.x);
+
+    glUniform1f(glGetUniformLocation(phongshader, "specularExponent"), specularExponent[2]);
+
+
+    DrawModel(terrainModel, phongshader, "in_Position", "in_Normal", NULL);
+
+    // ===========================================
+    // PASS 2: render albedo into fboAlbedo (terrain shader)
+    // ===========================================
+    useFBO(fbo2, 0L, 0L);
+    glViewport(0, 0, initWidth, initHeight);
+    glClearColor(0.0, 0.0, 0.0, 1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glUseProgram(program); // terrain shader
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+
+    glUniformMatrix4fv(glGetUniformLocation(program, "projMatrix"), 1, GL_TRUE, projectionMatrix.m);
+    glUniformMatrix4fv(glGetUniformLocation(program, "mdlMatrix"), 1, GL_TRUE, total.m);
+
+    // set uUp and uLightDir, same as before
     vec4 up4 = worldToView * vec4(0.0f, 1.0f, 0.0f, 0.0f);
     vec3 uUpView = Normalize(SetVector(up4.x, up4.y, up4.z));
     glUniform3f(glGetUniformLocation(program, "uUp"), uUpView.x, uUpView.y, uUpView.z);
-
-    // Light slightly tilted
     glUniform3f(glGetUniformLocation(program, "uLightDir"), 0.4f, 1.0f, 0.3f);
 
+    // bind terrain textures for terrain.frag (sand/rock/grass/snow)
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
-
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, tex1);
-
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, tex2);
-
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, tex3);
 
-     
-
     DrawModel(terrainModel, program, "inPosition", "inNormal", "inTexCoord");
-    
+
+    // ===========================================
+    // PASS 3: merge pass to default framebuffer
+    // ===========================================
+    useFBO(0L, 0L, 0L); // back to screen, no automatic texture binding
+    glViewport(0, 0, initWidth, initHeight);
+    glClearColor(0.0, 0.0, 0.0, 1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glUseProgram(mergeshader);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+
+    // Bind FBO textures:
+    //  unit 0 -> albedo
+    //  unit 1 -> light
+    //  unit 2 -> sky
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, fbo1->texid);    // albedoTex
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, fbo2->texid);    // lightTex
+
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, fbo3->texid);  // skyTex
+
+    DrawModel(squareModel, mergeshader, "in_Position", NULL, "in_TexCoord");
+
+    // GUI (SimpleGUI) on top
     sgDraw();
 
-     
-
     glutSwapBuffers();
-}
+   }
 
 void mouse(int button, int state, int x, int y)
 {
